@@ -9,7 +9,7 @@ import { grupoDoServico, issNoLocalDaPrestacao } from "./regras";
 import { lookupCep } from "./cnpjLookup";
 import { signDps } from "./sign";
 import { validateDps } from "./validate";
-import { emitirNfse as postNfse, type Ambiente } from "./client";
+import { emitirNfse as postNfse, agoraSefinMs, offsetRelogioSefinMs, type Ambiente } from "./client";
 import { getConvenio, getAliquotaParametrizada } from "./params";
 import { parseNfseXml } from "./nfseXml";
 import { reconcileEmissao, pendingEmissoes } from "./reconcile";
@@ -149,7 +149,30 @@ async function convenioAtivo(
   }
 }
 
+// dhEmi não pode ser posterior ao dhProc da Sefin (E0008). Usamos o relógio
+// da Sefin (header Date das respostas — já houve chamadas ao ADN nesta mesma
+// emissão, ver resolverAliquota/convenioAtivo) menos uma folga, para absorver
+// a resolução de 1 s do header e a latência. Não recua para antes do 1º dia da
+// competência (dCompet), para não criar outra inconsistência na virada do mês.
+const FOLGA_DHEMI_MS = 60_000;
+const FOLGA_DHEMI_RETRY_MS = 120_000;
+
+export function calcularDhEmi(competencia: string, agoraMs: number, folgaMs: number): Date {
+  let t = agoraMs - folgaMs;
+  const m = competencia.match(/^(\d{2})\/(\d{4})$/);
+  if (m) {
+    // 00:00 de Brasília (UTC-3) do dia 1 da competência.
+    const inicio = Date.UTC(Number(m[2]), Number(m[1]) - 1, 1, 3, 0, 0);
+    if (t < inicio && inicio <= agoraMs) t = inicio;
+  }
+  return new Date(t);
+}
+
 export async function emitirNfse(clientId: string, input: EmitirInput): Promise<NfseEmissaoRow> {
+  return emitirInterno(clientId, input, false);
+}
+
+async function emitirInterno(clientId: string, input: EmitirInput, retryRelogio: boolean): Promise<NfseEmissaoRow> {
   const [client] = await db.select().from(clients).where(eq(clients.id, clientId));
   if (!client) throw new NfseError("Cliente não encontrado.", { status: 404 });
 
@@ -225,7 +248,7 @@ export async function emitirNfse(clientId: string, input: EmitirInput): Promise<
     String((issEmOutraCidade ? cLocPrestacao : null) || atividade.municipioIncidencia || config.codigoMunicipio || ""),
   );
 
-  const dhEmi = new Date();
+  const dhEmi = calcularDhEmi(competencia, agoraSefinMs(), retryRelogio ? FOLGA_DHEMI_RETRY_MS : FOLGA_DHEMI_MS);
   const dpsInput = {
     ambiente,
     serie,
@@ -398,6 +421,21 @@ export async function emitirNfse(clientId: string, input: EmitirInput): Promise<
     // Dump completo no stdout (EasyPanel) — bloco delimitado, fácil de copiar.
     // Sempre imprime a resposta do Sefin; a DPS assinada só com NFSE_DEBUG=1.
     dumpRejeicao(err, { idDps: built.idDps, ambiente, dpsAssinada });
+
+    // E0008 (dhEmi posterior ao processamento): é o relógio do servidor
+    // adiantado, não erro do usuário. A resposta de erro já atualizou o offset
+    // do relógio da Sefin — tenta UMA vez de novo com um novo número de DPS
+    // (esta DPS foi recusada, não existe no Sefin) sem registrar a recusa.
+    if (!retryRelogio && err.codigo === "E0008") {
+      nfseLog("warn", "emissao.e0008_retry", {
+        idDps: built.idDps,
+        ambiente,
+        dhEmi: dhEmi.toISOString(),
+        offsetRelogioMs: offsetRelogioSefinMs(),
+        sefinDate: err.debug?.headers?.date,
+      });
+      return emitirInterno(clientId, input, true);
+    }
 
     // Rejeição definitiva (regra de negócio / esquema) ou certificado de
     // transmissão inválido: persiste 'rejeitada' e propaga.

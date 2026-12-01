@@ -80,6 +80,37 @@ export function ungzipB64(b64: string): string {
   }
 }
 
+// ---- relógio do Sistema Nacional --------------------------------------------
+// A Sefin recusa a DPS cujo dhEmi seja posterior ao seu próprio dhProc (E0008).
+// Se o relógio do servidor estiver adiantado em relação ao do gov.br, toda
+// emissão é recusada. Guardamos a diferença observada no header `Date` de cada
+// resposta da Sefin/ADN para gerar o dhEmi no relógio deles, não no nosso.
+let sefinClockOffsetMs = 0;
+
+function registrarRelogio(dateHeader: string | string[] | undefined): void {
+  const v = Array.isArray(dateHeader) ? dateHeader[0] : dateHeader;
+  if (!v) return;
+  const remoto = Date.parse(v);
+  if (!Number.isFinite(remoto)) return;
+  const offset = remoto - Date.now();
+  // Ignora valores absurdos (header quebrado) — mais de 1 dia de diferença.
+  if (Math.abs(offset) > 24 * 3600 * 1000) return;
+  if (Math.abs(offset - sefinClockOffsetMs) > 5_000) {
+    nfseLog("info", "relogio.offset", { offsetMs: offset });
+  }
+  sefinClockOffsetMs = offset;
+}
+
+/** "Agora" no relógio da Sefin/ADN (última diferença observada). */
+export function agoraSefinMs(): number {
+  return Date.now() + sefinClockOffsetMs;
+}
+
+/** Diferença atual (ms) entre o relógio da Sefin e o do servidor. */
+export function offsetRelogioSefinMs(): number {
+  return sefinClockOffsetMs;
+}
+
 interface RawResponse {
   status: number;
   ok: boolean;
@@ -117,6 +148,7 @@ function request(
       res.on("data", (c: Buffer) => chunks.push(c));
       res.on("end", () => {
         const buffer = Buffer.concat(chunks);
+        registrarRelogio(res.headers.date);
         resolve({
           status: res.statusCode || 0,
           ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,

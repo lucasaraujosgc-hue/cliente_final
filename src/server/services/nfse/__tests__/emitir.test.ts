@@ -47,6 +47,8 @@ vi.mock("../client", () => ({
   headDps: (...a: any[]) => headDps(...a),
   consultarDps: (...a: any[]) => consultarDps(...a),
   consultarNfse: (...a: any[]) => consultarNfse(...a),
+  agoraSefinMs: () => Date.now(),
+  offsetRelogioSefinMs: () => 0,
 }));
 
 const { emitirNfse } = await import("../emitir");
@@ -143,6 +145,34 @@ describe("emitirNfse — orquestração", () => {
     const [row] = await testDb.select().from(nfseEmissoes).where(eq(nfseEmissoes.clientId, CLIENT_ID));
     expect(row.status).toBe("rejeitada");
     expect(row.rejeicaoCodigo).toBe("E1234");
+  });
+
+  it("E0008 (relógio adiantado) → tenta 1x de novo com novo nº de DPS, sem gravar a recusa", async () => {
+    postNfse
+      .mockRejectedValueOnce(
+        new NfseError("[E0008] A data de emissão da DPS não pode ser posterior à data do seu processamento.", {
+          status: 400,
+          reason: "rejeitada",
+          codigo: "E0008",
+        }),
+      )
+      .mockResolvedValueOnce(okResult());
+    const row = await emitirNfse(CLIENT_ID, input);
+    expect(row.status).toBe("emitida");
+    expect(postNfse).toHaveBeenCalledTimes(2);
+    const rows = await testDb.select().from(nfseEmissoes).where(eq(nfseEmissoes.clientId, CLIENT_ID));
+    expect(rows).toHaveLength(1);
+  });
+
+  it("E0008 duas vezes → grava 'rejeitada' e lança (sem loop)", async () => {
+    const e0008 = () =>
+      new NfseError("[E0008] dhEmi posterior", { status: 400, reason: "rejeitada", codigo: "E0008" });
+    postNfse.mockRejectedValueOnce(e0008()).mockRejectedValueOnce(e0008());
+    await expect(emitirNfse(CLIENT_ID, input)).rejects.toMatchObject({ codigo: "E0008" });
+    expect(postNfse).toHaveBeenCalledTimes(2);
+    const rows = await testDb.select().from(nfseEmissoes).where(eq(nfseEmissoes.clientId, CLIENT_ID));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe("rejeitada");
   });
 
   it("HTTP 500 / indisponibilidade → linha 'processando' e lança 202", async () => {
